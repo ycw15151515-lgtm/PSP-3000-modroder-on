@@ -32,6 +32,7 @@ StreamInfo *streamInfoPtr = NULL;
 int currentMusicTrack = -1;
 
 #define AUDIO_FREQUENCY (44100)
+#define MUSIC_SRC_FRAMES (256)
 #define AUDIO_SAMPLES   (0x800)
 #define AUDIO_CHANNELS  (2)
 #define ADJUST_VOLUME(s, v) (s = (s * v) / MAX_VOLUME)
@@ -259,37 +260,91 @@ void ProcessMusicStream(Sint32 *stream, size_t bytes_wanted)
         case MUSIC_READY:
         case MUSIC_PLAYING: {
 #if RETRO_USING_PSP
-            size_t bytes_gotten = 0;
-            byte *buffer = (byte *)malloc(bytes_wanted);
-            memset(buffer, 0, bytes_wanted);
-            while (bytes_gotten < bytes_wanted) {
-                long bytes_read = ov_read(&streamInfoPtr->vorbisFile, (char *)streamInfoPtr->buffer,
-                                          sizeof(streamInfoPtr->buffer) > (bytes_wanted - bytes_gotten) ? (bytes_wanted - bytes_gotten)
-                                                                                                        : sizeof(streamInfoPtr->buffer),
-                                          0, 2, 1, &streamInfoPtr->vorbBitstream);
+            const int srcRate     = streamInfoPtr->sampleRate > 0 ? streamInfoPtr->sampleRate : AUDIO_FREQUENCY;
+            const int srcChannels = streamInfoPtr->channels   > 0 ? streamInfoPtr->channels   : 2;
+
+            static Sint16 srcBuffer[MUSIC_SRC_FRAMES * 2];
+            static Sint16 outBuffer[MIX_BUFFER_SAMPLES];
+            static int srcHeld          = 0;
+            static int srcPhase         = 0;
+            static const void *srcOwner = NULL;
+            static int srcOwnerRate     = 0;
+            static int srcOwnerChannels = 0;
+            static int srcLastStatus    = MUSIC_STOPPED;
+
+            if (srcOwner != streamInfoPtr || srcOwnerRate != srcRate || srcOwnerChannels != srcChannels
+                || (srcLastStatus != MUSIC_PLAYING && srcLastStatus != MUSIC_READY)) {
+                srcOwner         = streamInfoPtr;
+                srcOwnerRate     = srcRate;
+                srcOwnerChannels = srcChannels;
+                srcHeld          = 0;
+                srcPhase         = 0;
+            }
+            srcLastStatus = musicStatus;
+
+            size_t outSamples = bytes_wanted / sizeof(Sint16);
+            if (outSamples > MIX_BUFFER_SAMPLES)
+                outSamples = MIX_BUFFER_SAMPLES;
+            const int outFrames = (int)(outSamples / 2);
+
+            const int step = (int)(((long long)srcRate << 16) / AUDIO_FREQUENCY);
+            int needed     = ((srcPhase + step * outFrames) >> 16) + 1;
+            if (needed > MUSIC_SRC_FRAMES)
+                needed = MUSIC_SRC_FRAMES;
+
+            bool ended = false;
+            while (srcHeld < needed) {
+                long bytes_read = ov_read(&streamInfoPtr->vorbisFile, (char *)(srcBuffer + srcHeld * srcChannels),
+                                          (needed - srcHeld) * srcChannels * (int)sizeof(Sint16), 0, 2, 1,
+                                          &streamInfoPtr->vorbBitstream);
 
                 if (bytes_read == 0) {
                     if (streamInfoPtr->trackLoop) {
                         ov_pcm_seek(&streamInfoPtr->vorbisFile, streamInfoPtr->loopPoint);
                         continue;
                     }
-                    else {
-                        musicStatus = MUSIC_STOPPED;
-                        break;
-                    }
+                    musicStatus = MUSIC_STOPPED;
+                    ended       = true;
+                    break;
                 }
-
-                if (bytes_read > 0) {
-                    memcpy(buffer + bytes_gotten, streamInfoPtr->buffer, bytes_read);
-                    bytes_gotten += bytes_read;
+                if (bytes_read < 0) {
+                    musicStatus = MUSIC_STOPPED;
+                    ended       = true;
+                    break;
                 }
+                srcHeld += (int)(bytes_read / (srcChannels * (int)sizeof(Sint16)));
             }
 
-            if (bytes_gotten > 0) {
-                ProcessAudioMixing(stream, (const Sint16 *)buffer, bytes_gotten / sizeof(Sint16), (bgmVolume * masterVolume) / MAX_VOLUME, 0);
+            int produced = 0;
+            while (produced < outFrames) {
+                const int idx = srcPhase >> 16;
+                if (idx >= srcHeld)
+                    break;
+
+                const Sint16 *frame          = srcBuffer + idx * srcChannels;
+                outBuffer[produced * 2 + 0]  = frame[0];
+                outBuffer[produced * 2 + 1]  = srcChannels > 1 ? frame[1] : frame[0];
+                srcPhase                    += step;
+                ++produced;
             }
-            if (bytes_wanted > 0)
-                free(buffer);
+
+            int consumed = srcPhase >> 16;
+            if (consumed > srcHeld)
+                consumed = srcHeld;
+            if (consumed > 0) {
+                srcHeld -= consumed;
+                if (srcHeld > 0)
+                    memmove(srcBuffer, srcBuffer + consumed * srcChannels, srcHeld * srcChannels * sizeof(Sint16));
+                srcPhase -= consumed << 16;
+            }
+            if (ended) {
+                srcHeld  = 0;
+                srcPhase = 0;
+            }
+
+            if (produced > 0)
+                ProcessAudioMixing(stream, outBuffer, produced * 2, (bgmVolume * masterVolume) / MAX_VOLUME, 0);
+
 #elif RETRO_USING_SDL2
             while (musicStatus == MUSIC_PLAYING && SDL_AudioStreamAvailable(streamInfoPtr->stream) < bytes_wanted) {
                 // We need more samples: get some
