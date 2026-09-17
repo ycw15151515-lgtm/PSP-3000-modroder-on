@@ -111,22 +111,41 @@ inline void FlipScreen() {
 inline void CopyToVram(ushort* src, int srcWidth, int srcHeight, int srcPitch) {
     ushort* vram = pspVramBuffer;
 
-    for (int y = 0; y < PSP_SCREEN_HEIGHT; y++) {
-        int srcY = (y * srcHeight) / PSP_SCREEN_HEIGHT;
-        ushort* srcRow = src + srcY * srcPitch;
-        ushort* dstRow = vram + y * PSP_LINE_SIZE;
+    static int cachedSrcWidth  = -1;
+    static int cachedSrcHeight = -1;
+    static int xLUT[PSP_SCREEN_WIDTH];
+    static int yLUT[PSP_SCREEN_HEIGHT];
 
-        for (int x = 0; x < PSP_SCREEN_WIDTH; x++) {
-            int srcX = (x * srcWidth) / PSP_SCREEN_WIDTH;
-            dstRow[x] = srcRow[srcX];
+    if (srcWidth != cachedSrcWidth || srcHeight != cachedSrcHeight) {
+        for (int x = 0; x < PSP_SCREEN_WIDTH; x++)
+            xLUT[x] = (x * srcWidth) / PSP_SCREEN_WIDTH;
+        for (int y = 0; y < PSP_SCREEN_HEIGHT; y++)
+            yLUT[y] = (y * srcHeight) / PSP_SCREEN_HEIGHT;
+
+        cachedSrcWidth  = srcWidth;
+        cachedSrcHeight = srcHeight;
+    }
+
+    for (int y = 0; y < PSP_SCREEN_HEIGHT; y++) {
+        ushort* srcRow = src + yLUT[y] * srcPitch;
+        u32* dstRow = (u32*)(vram + y * PSP_LINE_SIZE);
+
+        int x = 0;
+        for (; x < PSP_SCREEN_WIDTH - 1; x += 2) {
+            u32 p0 = srcRow[xLUT[x]];
+            u32 p1 = srcRow[xLUT[x + 1]];
+            dstRow[x >> 1] = p0 | (p1 << 16);
         }
+        if (x < PSP_SCREEN_WIDTH)
+            vram[y * PSP_LINE_SIZE + x] = srcRow[xLUT[x]];
     }
 }
 inline void ClearScreen(ushort color) {
-    ushort* vram = pspVramBuffer;
-    for (int i = 0; i < PSP_LINE_SIZE * PSP_SCREEN_HEIGHT; i++) {
-        vram[i] = color;
-    }
+    u32* vram = (u32*)pspVramBuffer;
+    u32 fill = color | (color << 16);
+    int count = (PSP_LINE_SIZE * PSP_SCREEN_HEIGHT) >> 1;
+    for (int i = 0; i < count; i++)
+        vram[i] = fill;
 }
 
 inline void InitTiming() {
